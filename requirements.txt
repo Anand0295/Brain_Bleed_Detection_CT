@@ -1,0 +1,11 @@
+torch
+torchvision
+pydicom
+opencv-python-headless
+numpy
+pandas
+scikit-learn
+matplotlib
+seaborn
+streamlit
+tqdm

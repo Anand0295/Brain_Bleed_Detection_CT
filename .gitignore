@@ -1,0 +1,17 @@
+# Never upload licensed medical CT DICOMs or raw datasets
+data/
+*.dcm
+*.png
+*.jpg
+*.jpeg
+*.csv
+*.zip
+
+# Large raw checkpoints & caches (brain_bleed_bundle.pkl is tracked for Streamlit Cloud)
+*.pt
+*.pth
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.DS_Store
