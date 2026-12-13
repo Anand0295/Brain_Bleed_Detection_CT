@@ -118,7 +118,7 @@ def to_model_tensor(stacked_3ch: np.ndarray) -> np.ndarray:
     return norm.transpose(2, 0, 1).astype(np.float32)
 
 
-def _write_calibration_dicom(path: Path, patient_id: str, bleed_subtype: str | None) -> None:
+def _write_calibration_dicom(path: Path, patient_id: str, bleed_subtype: str | None, co_ivh: bool = False) -> None:
     """Write a valid CT DICOM slice with realistic skull/brain/bleed Hounsfield Units."""
     img_size = 256
     yy, xx = np.ogrid[:img_size, :img_size]
@@ -148,6 +148,8 @@ def _write_calibration_dicom(path: Path, patient_id: str, bleed_subtype: str | N
     elif bleed_subtype == "subarachnoid":
         sulci = (dist <= 78) & (dist >= 64) & ((yy % 14) < 3) & (xx > 110)
         hu[sulci] = 62.0
+    if co_ivh:
+        hu[vent & (xx > cx)] = 68.0
 
     intercept = -1024.0
     raw = np.clip(hu - intercept, 0, 4095).astype(np.uint16)
@@ -175,7 +177,7 @@ def _write_calibration_dicom(path: Path, patient_id: str, bleed_subtype: str | N
     ds.save_as(str(path), enforce_file_format=True)
 
 
-def ensure_ich_data(data_dir: str | Path = "data", n_patients: int = 40, slices_per_patient: int = 5) -> tuple[Path, Path]:
+def ensure_ich_data(data_dir: str | Path = "data", n_patients: int = 70, slices_per_patient: int = 5) -> tuple[Path, Path]:
     """Use local RSNA stage_2_train.csv + train/*.dcm if present, else generate patient-grouped DICOM subset."""
     data_path = Path(data_dir)
     csv_path = data_path / "stage_2_train.csv"
@@ -198,14 +200,15 @@ def ensure_ich_data(data_dir: str | Path = "data", n_patients: int = 40, slices_
         for s_idx in range(slices_per_patient):
             img_id = f"ID_PAT{p_idx:03d}_SL{s_idx:02d}"
             slice_bleed = patient_subtype if (has_bleed and s_idx in (1, 2, 3)) else None
-            _write_calibration_dicom(dcm_dir / f"{img_id}.dcm", pid, slice_bleed)
+            co_ivh = bool(slice_bleed == "intraparenchymal" and (p_idx % 4 == 3) and rng.random() > 0.4)
+            _write_calibration_dicom(dcm_dir / f"{img_id}.dcm", pid, slice_bleed, co_ivh=co_ivh)
 
             active = {st: 0 for st in SUBTYPES}
             if slice_bleed is not None:
                 active["any"] = 1
                 active[slice_bleed] = 1
-                if p_idx % 4 == 3 and slice_bleed == "intraparenchymal":
-                    active["intraventricular"] = int(rng.random() > 0.4)
+                if co_ivh:
+                    active["intraventricular"] = 1
             for st in SUBTYPES:
                 rows.append({"ID": f"{img_id}_{st}", "Label": active[st]})
 

@@ -61,12 +61,16 @@ class BrainBleedDataset(Dataset):
 
 
 class BrainBleedNet(torch.nn.Module):
-    """Pretrained ResNet-50 backbone with Dropout-regularized head and 6 multi-label logits."""
+    """Pretrained ResNet-50 (frozen early stem/stages + regularized head) with 6 multi-label logits."""
 
-    def __init__(self, pretrained: bool = True, dropout: float = 0.35):
+    def __init__(self, pretrained: bool = True, dropout: float = 0.45, freeze_early: bool = True):
         super().__init__()
         weights = ResNet50_Weights.IMAGENET1K_V2 if pretrained else None
         self.cnn = torchvision.models.resnet50(weights=weights)
+        if freeze_early:
+            for layer_name in ("conv1", "bn1", "layer1", "layer2", "layer3"):
+                for param in getattr(self.cnn, layer_name).parameters():
+                    param.requires_grad = False
         n = self.cnn.fc.in_features
         self.cnn.fc = torch.nn.Identity()
         self.head = torch.nn.Sequential(
@@ -132,13 +136,13 @@ def check_fit_status(train_loss: float, val_loss: float) -> str:
 def train_model(
     data_dir: str | Path = "data",
     subset_limit: int | None = 1500,
-    epochs: int = 8,
+    epochs: int = 12,
     batch_size: int = 16,
     image_size: int = 256,
-    lr: float = 2e-4,
-    l1_lambda: float = 1e-5,
-    l2_lambda: float = 1e-3,
-    patience: int = 3,
+    lr: float = 3e-4,
+    l1_lambda: float = 5e-5,
+    l2_lambda: float = 1e-2,
+    patience: int = 4,
     pretrained: bool = True,
 ) -> tuple[torch.nn.Module, pd.DataFrame, dict[str, list]]:
     """Run patient-grouped training with L1 + L2 regularization, MultiLabelBinarizer encoding, and early stopping."""
@@ -173,8 +177,14 @@ def train_model(
     device = get_device()
     model = BrainBleedNet(pretrained=pretrained).to(device)
     loss_fn = torch.nn.BCEWithLogitsLoss()
-    # Explicit L2 regularization via weight_decay + explicit L1 penalty on head weights
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=l2_lambda)
+    # Explicit L2 regularization via weight_decay + differential LR + L1 penalty on head
+    optimizer = torch.optim.AdamW(
+        [
+            {"params": [p for p in model.cnn.parameters() if p.requires_grad], "lr": lr * 0.25},
+            {"params": model.head.parameters(), "lr": lr},
+        ],
+        weight_decay=l2_lambda,
+    )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1))
 
     best_val_loss = float("inf")
