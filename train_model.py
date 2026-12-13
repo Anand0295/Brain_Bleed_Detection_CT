@@ -61,24 +61,20 @@ class BrainBleedDataset(Dataset):
 
 
 class BrainBleedNet(torch.nn.Module):
-    """Pretrained ResNet-50 (frozen early stem/stages + regularized head) with 6 multi-label logits."""
+    """Pretrained ResNet-50 backbone with Dropout-regularized head and 6 multi-label logits."""
 
-    def __init__(self, pretrained: bool = True, dropout: float = 0.45, freeze_early: bool = True):
+    def __init__(self, pretrained: bool = True, dropout: float = 0.30):
         super().__init__()
         weights = ResNet50_Weights.IMAGENET1K_V2 if pretrained else None
         self.cnn = torchvision.models.resnet50(weights=weights)
-        if freeze_early:
-            for layer_name in ("conv1", "bn1", "layer1", "layer2", "layer3"):
-                for param in getattr(self.cnn, layer_name).parameters():
-                    param.requires_grad = False
         n = self.cnn.fc.in_features
         self.cnn.fc = torch.nn.Identity()
         self.head = torch.nn.Sequential(
             torch.nn.Dropout(dropout),
-            torch.nn.Linear(n, 256),
+            torch.nn.Linear(n, 128),
             torch.nn.ReLU(),
             torch.nn.Dropout(dropout * 0.5),
-            torch.nn.Linear(256, len(SUBTYPES)),
+            torch.nn.Linear(128, len(SUBTYPES)),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -136,12 +132,12 @@ def check_fit_status(train_loss: float, val_loss: float) -> str:
 def train_model(
     data_dir: str | Path = "data",
     subset_limit: int | None = 1500,
-    epochs: int = 12,
+    epochs: int = 10,
     batch_size: int = 16,
     image_size: int = 256,
-    lr: float = 3e-4,
-    l1_lambda: float = 5e-5,
-    l2_lambda: float = 1e-2,
+    lr: float = 1.5e-4,
+    l1_lambda: float = 3e-5,
+    l2_lambda: float = 5e-3,
     patience: int = 4,
     pretrained: bool = True,
 ) -> tuple[torch.nn.Module, pd.DataFrame, dict[str, list]]:
@@ -176,15 +172,13 @@ def train_model(
 
     device = get_device()
     model = BrainBleedNet(pretrained=pretrained).to(device)
-    loss_fn = torch.nn.BCEWithLogitsLoss()
-    # Explicit L2 regularization via weight_decay + differential LR + L1 penalty on head
-    optimizer = torch.optim.AdamW(
-        [
-            {"params": [p for p in model.cnn.parameters() if p.requires_grad], "lr": lr * 0.25},
-            {"params": model.head.parameters(), "lr": lr},
-        ],
-        weight_decay=l2_lambda,
-    )
+    # Gentle class balance (<=2.0) + label smoothing to prevent overconfident probability calibration drift
+    pos_counts = train_df[SUBTYPES].sum(axis=0).values
+    neg_counts = np.maximum(len(train_df) - pos_counts, 1.0)
+    pos_w = np.clip(neg_counts / np.maximum(pos_counts, 1.0), 1.0, 2.0)
+    loss_fn = torch.nn.BCEWithLogitsLoss(pos_weight=torch.tensor(pos_w, dtype=torch.float32, device=device))
+    # Explicit L2 regularization via weight_decay + explicit L1 penalty on head weights
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=l2_lambda)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1))
 
     best_val_loss = float("inf")
@@ -199,14 +193,16 @@ def train_model(
         tr_loss = 0.0
         for x, y in train_loader:
             x, y = x.to(device), y.to(device)
+            y_smooth = y * 0.96 + 0.02
             optimizer.zero_grad()
             logits = model(x)
             l1_norm = sum(p.abs().sum() for p in model.head.parameters())
-            loss = loss_fn(logits, y) + l1_lambda * l1_norm
+            base_loss = loss_fn(logits, y_smooth)
+            loss = base_loss + l1_lambda * l1_norm
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             optimizer.step()
-            tr_loss += float(loss_fn(logits, y).item()) * len(x)
+            tr_loss += float(base_loss.item()) * len(x)
         scheduler.step()
 
         model.eval()
