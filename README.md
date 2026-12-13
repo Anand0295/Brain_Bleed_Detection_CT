@@ -39,3 +39,7 @@ Because raw CT pixel intensities vary by scanner calibration and subtle hemorrha
 - Domain: Neuroradiology & Emergency Medical Imaging
 
 This project demonstrates end-to-end patient-safe CT DICOM windowing, multi-label neural network training, and clinician-friendly inference without exposing licensed medical scans on GitHub.
+
+## Live App
+
+- https://brainbleeddetectionct-iqtk8cd5cozwdpazuyhb3p.streamlit.app
