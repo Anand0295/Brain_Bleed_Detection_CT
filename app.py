@@ -9,8 +9,8 @@ import pydicom
 import streamlit as st
 import torch
 
-from preprocessing import SUBTYPES, apply_three_windows, to_model_tensor
-from train_model import BUNDLE_PATH, BrainBleedNet
+from preprocessing import SUBTYPES, apply_three_windows, to_model_tensor, validate_ct_slice
+from train_model import BUNDLE_PATH, BrainBleedNet, predict_with_uncertainty
 
 st.set_page_config(
     page_title="Brain Bleed Detection on CT",
@@ -107,23 +107,31 @@ with st.container(border=True):
         w3.image(stacked_3ch[:, :, 2], caption="Soft Tissue (40 / 380)", clamp=True)
 
     with col_out:
-        if st.button("Predict Brain Bleed Risk", type="primary"):
+        valid_scan, scan_reason = validate_ct_slice(stacked_3ch)
+        if not valid_scan:
+            st.warning(f"Input blocked from inference: {scan_reason}")
+        elif st.button("Predict Brain Bleed Risk", type="primary"):
             x = torch.from_numpy(to_model_tensor(stacked_3ch)).unsqueeze(0).float()
-            with torch.no_grad():
-                probs = torch.sigmoid(model(x)).squeeze(0).cpu().numpy()
-            st.session_state["ct_probs"] = {name: float(probs[i]) for i, name in enumerate(subtypes)}
+            mean_probs, std_probs = predict_with_uncertainty(model, x, n_mc=6)
+            st.session_state["ct_probs"] = {name: float(mean_probs[i]) for i, name in enumerate(subtypes)}
+            st.session_state["ct_std"] = {name: float(std_probs[i]) for i, name in enumerate(subtypes)}
 
         if "ct_probs" in st.session_state:
             res = st.session_state["ct_probs"]
+            stds = st.session_state.get("ct_std", {})
             any_prob = res.get("any", 0.0)
+            any_std = stds.get("any", 0.0)
             subtype_items = [(k, v) for k, v in res.items() if k != "any"]
             top_name, top_prob = max(subtype_items, key=lambda item: item[1])
 
             m1, m2 = st.columns(2)
             m1.metric("Any Bleed Risk", f"{any_prob * 100:.1f}%")
             m2.metric("Highest Subtype", f"{top_name.title()}")
+            st.write(f"Model stability (MC-Dropout uncertainty): **± {any_std * 100:.1f}%**")
 
-            if any_prob >= 0.5:
+            if any_std >= 0.15:
+                st.warning("High predictive uncertainty detected — verify CT slice orientation or contrast.")
+            elif any_prob >= 0.5:
                 st.warning(f"Elevated bleed signal detected (strongest subtype: {top_name}, {top_prob * 100:.1f}%).")
             else:
                 st.info("No acute intracranial hemorrhage pattern detected above screening threshold.")

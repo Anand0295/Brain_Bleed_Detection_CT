@@ -9,6 +9,8 @@ import pydicom
 from pydicom.dataset import FileDataset
 from pydicom.uid import ExplicitVRLittleEndian, generate_uid
 
+from sklearn.preprocessing import MultiLabelBinarizer
+
 SUBTYPES = [
     "any",
     "epidural",
@@ -17,6 +19,8 @@ SUBTYPES = [
     "subarachnoid",
     "subdural",
 ]
+
+DEFAULT_CLASSES = SUBTYPES
 
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
@@ -32,6 +36,47 @@ def reshape_ich_labels(csv_path: str | Path) -> pd.DataFrame:
         .fillna(0.0)
     )
     return labels.astype(np.float32)
+
+
+def encode_subtype_labels(df: pd.DataFrame) -> tuple[pd.DataFrame, MultiLabelBinarizer]:
+    """Verify binary multi-label encoding across all 6 hemorrhage classes using MultiLabelBinarizer."""
+    mlb = MultiLabelBinarizer(classes=SUBTYPES)
+    present_lists = [
+        [st for st in SUBTYPES if row[st] >= 0.5]
+        for _, row in df[SUBTYPES].iterrows()
+    ]
+    encoded = mlb.fit_transform(present_lists).astype(np.float32)
+    encoded_df = pd.DataFrame(encoded, index=df.index, columns=list(mlb.classes_))
+    return encoded_df, mlb
+
+
+def validate_ct_slice(stacked_3ch: np.ndarray) -> tuple[bool, str]:
+    """Detect blank, uniform, or out-of-distribution uploads to prevent hallucinated predictions."""
+    if stacked_3ch is None or stacked_3ch.ndim != 3 or stacked_3ch.shape[2] != 3:
+        return False, "Input image does not have 3 valid Hounsfield window channels."
+    brain_ch = stacked_3ch[:, :, 0]
+    std_val = float(np.std(brain_ch))
+    fg_ratio = float(np.mean((brain_ch > 0.02) & (brain_ch < 0.98)))
+    if std_val < 0.02:
+        return False, "Image contrast variance is near zero (blank or uniform input)."
+    if fg_ratio < 0.03:
+        return False, "Insufficient brain tissue contrast inside Hounsfield window range."
+    return True, "Valid CT contrast profile."
+
+
+def augment_ct_slice(stacked_3ch: np.ndarray, rng: np.random.Generator | None = None) -> np.ndarray:
+    """Apply subtle rotation/intensity jitter during training to prevent slice memorization."""
+    rng = rng or np.random.default_rng()
+    h, w, _ = stacked_3ch.shape
+    angle = float(rng.uniform(-8.0, 8.0))
+    tx = float(rng.uniform(-0.03 * w, 0.03 * w))
+    ty = float(rng.uniform(-0.03 * h, 0.03 * h))
+    mat = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle, 1.0)
+    mat[0, 2] += tx
+    mat[1, 2] += ty
+    warped = cv2.warpAffine(stacked_3ch, mat, (w, h), borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+    noise = rng.normal(0.0, 0.015, size=warped.shape).astype(np.float32)
+    return np.clip(warped + noise, 0.0, 1.0).astype(np.float32)
 
 
 def window(hu: np.ndarray, level: float, width: float) -> np.ndarray:
